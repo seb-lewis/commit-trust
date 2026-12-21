@@ -14,9 +14,11 @@ Commands
 
 Exit codes: 0 PASS, 1 WARN (unsigned or needs a look, nothing malicious-looking), 2 FAIL (red flags), 3 error.
 """
+from contextlib import contextmanager
+import fcntl, tempfile
 import argparse, datetime, json, os, re, subprocess, sys
 
-VERSION = "1.4.6"
+VERSION = "1.4.8"
 HOME = os.path.expanduser("~")
 CONFIG_PATH = os.environ.get("COMMIT_TRUST_CONFIG", os.path.join(HOME, ".config/commit-trust/config.json"))
 STATE = os.environ.get("COMMIT_TRUST_STATE", os.path.join(HOME, ".local/state/commit-trust"))
@@ -123,11 +125,26 @@ def load_commit_cache(slug):
     except (OSError, ValueError):
         return {}
 
-def save_commit_cache(slug, cache):
-    tmp = verdict_cache_path(slug) + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cache, f)
-    os.replace(tmp, verdict_cache_path(slug))
+@contextmanager
+def commit_cache(slug, offline=False):
+    if offline:
+        yield load_commit_cache(slug)
+        return
+    path = verdict_cache_path(slug)
+    # Lock a stable inode across read, evaluation (including recheck clears) and replace.
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = load_commit_cache(slug)
+        yield cache
+        with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path),
+                                         suffix=".tmp", delete=False) as tmp:
+            try:
+                json.dump(cache, tmp)
+                tmp.close()
+                os.replace(tmp.name, path)
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
 
 # ---------------------------------------------------------------- file classification
 
@@ -869,7 +886,7 @@ def evaluate(repo, cfg, slug, head, bases, cache, offline=False, fresh=False):
 # otherwise block every local `gate` on that branch forever. Such a commit is downgraded to WARN only when the
 # CLI can PROVE, against the HEAD being checked, that nothing it introduced survives. Not cached: re-proved per
 # run and per HEAD. Never applies to HEAD itself, to unpushed commits, or in `ci` / `pr` modes; `gha` uses it only
-# when a run re-checks published default-branch history (dispatch/schedule on the default branch).
+# for dispatch/schedule runs, which re-check published default-branch history instead of bringing commits in.
 REMEDIABLE_META = {"replayed-metadata", "identity-forged", "identity-unknown", "identity-name", "timezone"}
 
 def blob_id(repo, rev, path):
@@ -1033,14 +1050,12 @@ def cmd_check(a, cfg):
         kept = [b for b in bases if not is_ancestor(repo, head, b)]
         on_default = len(kept) < len(bases)
         bases = kept
-    cache = load_commit_cache(slug)
-    results, truncated, _ = evaluate(repo, cfg, slug, head, bases, cache, offline=a.offline,
-                                     fresh=getattr(a, "recheck", False))
-    if on_default:
-        # Checking published default-branch history: FAILs the CLI proves are fully fixed at HEAD become WARN.
-        results = remediate_history(repo, cfg, results, head, local_default_base(repo))
-    if not a.offline:
-        save_commit_cache(slug, cache)
+    with commit_cache(slug, offline=a.offline) as cache:
+        results, truncated, _ = evaluate(repo, cfg, slug, head, bases, cache, offline=a.offline,
+                                         fresh=getattr(a, "recheck", False))
+        if on_default:
+            # Checking published default-branch history: FAILs the CLI proves are fully fixed at HEAD become WARN.
+            results = remediate_history(repo, cfg, results, head, local_default_base(repo))
     v = overall(results, truncated)
     if a.json:
         print(json.dumps({"verdict": v, "truncated": truncated, "commits": results}, indent=2))
@@ -1056,9 +1071,8 @@ def cmd_pr(a, cfg):
     if head != pr["head"]["sha"]:
         print("warning: fetched head %s differs from API head %s" % (head[:10], pr["head"]["sha"][:10]), file=sys.stderr)
     base = git(path, "rev-parse", "refs/remotes/origin/%s" % pr["base"]["ref"]).strip()
-    cache = load_commit_cache(a.slug)
-    results, truncated, _ = evaluate(path, cfg, a.slug, head, [base], cache)
-    save_commit_cache(a.slug, cache)
+    with commit_cache(a.slug) as cache:
+        results, truncated, _ = evaluate(path, cfg, a.slug, head, [base], cache)
     v = overall(results, truncated)
     print("PR #%s %s -> %s (%s)\n" % (a.number, pr["head"]["ref"], pr["base"]["ref"], snip(pr["title"], 60))) if not a.json else None
     if a.json:
@@ -1091,9 +1105,8 @@ def cmd_ci(a, cfg):
             bases.append(git(path, "merge-base", a.sha, "refs/remotes/origin/%s" % dflt).strip())
         except GitError:
             pass
-    cache = load_commit_cache(a.slug)
-    results, truncated, approved = evaluate(path, cfg, a.slug, a.sha, bases, cache, fresh=a.recheck)
-    save_commit_cache(a.slug, cache)
+    with commit_cache(a.slug) as cache:
+        results, truncated, approved = evaluate(path, cfg, a.slug, a.sha, bases, cache, fresh=a.recheck)
     v = overall(results, truncated)
     if a.sha in approved and v == "FAIL":
         v = "WARN"
@@ -1147,9 +1160,12 @@ def cmd_gha(a, cfg):
             old = git(repo, "rev-parse", "--verify", "--quiet", head + "~20", check=False).strip()
             if old:
                 bases.append(old)
-            # These commits are already published on the default branch rather than brought in by this event, so
-            # (as in the local gate) FAILs the CLI proves are fully fixed at HEAD may become remediated-history WARNs.
-            historical = git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/%s" % dflt, check=False).strip() or None
+            # A dispatch/schedule run brings in no commits: it re-checks history already published on the default
+            # branch, so (as in the local gate) FAILs the CLI proves are fully fixed at HEAD may become
+            # remediated-history WARNs. A push with an all-zero "before" (branch creation, including the initial
+            # push of the default branch) is introducing these commits, so it keeps full enforcement.
+            if ev_name in ("workflow_dispatch", "schedule"):
+                historical = git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/%s" % dflt, check=False).strip() or None
     for b in bases:  # a force-push's "before" may not be in the clone
         if not git(repo, "rev-parse", "--verify", "--quiet", b + "^{commit}", check=False).strip():
             git(repo, "fetch", "--quiet", "--no-tags", "origin", b, check=False)
