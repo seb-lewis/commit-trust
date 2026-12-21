@@ -1,10 +1,10 @@
 #!/bin/sh
-# Install commit-trust v1.4.6: downloads commit_trust.py from the GitHub release, checks it against the
+# Install commit-trust v1.4.8: downloads commit_trust.py from the GitHub release, checks it against the
 # SHA-256 below, and installs a `commit-trust` command into $PREFIX/bin (default ~/.local/bin). No sudo.
 # Read this script before running it.
 set -eu
-VERSION="v1.4.6"
-SHA256="05015ae696510142fe271a15e82d684ac39558067658b611f694507928f23a63"
+VERSION="v1.4.8"
+SHA256="6379cf9743b40e9cd1037f6f0b29267a75024d3eba38b2e427ee7751a074e7de"
 REPO="seb-lewis/commit-trust"
 PREFIX="${PREFIX:-$HOME/.local}"
 URL="https://github.com/$REPO/releases/download/$VERSION/commit_trust.py"
